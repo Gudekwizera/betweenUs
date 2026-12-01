@@ -1,5 +1,6 @@
 """Between Us: account-free, two-player relationship game. Python standard library only."""
 import json
+import gzip
 import os
 import random
 import secrets
@@ -14,16 +15,23 @@ ROOT = Path(__file__).parent
 DB = Path(os.environ.get('DATABASE_PATH', '/tmp/between-us.sqlite3'))
 DB.parent.mkdir(parents=True, exist_ok=True)
 LOCK = threading.RLock()
+CHANGED = threading.Condition(LOCK)
+WATCH_TIMEOUT = 18
 QUESTIONS = json.loads((ROOT / 'questions.json').read_text(encoding='utf-8'))
 PUZZLES = json.loads((ROOT / 'puzzle_data.json').read_text(encoding='utf-8'))
 with sqlite3.connect(DB) as db:
     db.execute('CREATE TABLE IF NOT EXISTS rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS puzzle_rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS hangman_rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)')
 
 
 def store(code, room):
+    room["revision"] = room.get("revision", 0) + 1
     with sqlite3.connect(DB) as db:
         db.execute('INSERT OR REPLACE INTO rooms VALUES (?, ?, ?)', (code, json.dumps(room), int(time.time())))
+
+
+    CHANGED.notify_all()
 
 
 def load(code):
@@ -39,13 +47,17 @@ def public(room, player):
         'players': room['players'], 'me': player, 'used': room['used'],
         'turn': room['turn'], 'active': room['active'], 'answers': room['answers'],
         'plans': room['plans'], 'question': room['board'][room['active']] if room['active'] is not None else None,
-        'round': room['round'],
+        'round': room['round'], 'revision': room.get('revision', 0),
     }
 
 
 def puzzle_store(code, room):
+    room["revision"] = room.get("revision", 0) + 1
     with sqlite3.connect(DB) as db:
         db.execute('INSERT OR REPLACE INTO puzzle_rooms VALUES (?, ?, ?)', (code, json.dumps(room), int(time.time())))
+
+
+    CHANGED.notify_all()
 
 
 def puzzle_load(code):
@@ -64,7 +76,7 @@ def puzzle_public(room, me):
         'puzzle': {'title': challenge['title'], 'scene': challenge['scene'],
                    'clue': challenge['clues'][me]} if challenge else None,
         'messages': room['messages'][-50:], 'hint': room['hint'],
-        'feedback': room['feedback'],
+        'feedback': room['feedback'], 'revision': room.get('revision', 0),
     }
 
 
@@ -135,22 +147,137 @@ def puzzle_action(request):
     return puzzle_public(room, me)
 
 
+# Hangman: secret words never leave the server until the round finishes.
+HANGMAN_MAX_MISSES = 6
+
+def hang_store(code, room):
+    room["revision"] = room.get("revision", 0) + 1
+    with sqlite3.connect(DB) as db:
+        db.execute('INSERT OR REPLACE INTO hangman_rooms VALUES (?, ?, ?)', (code, json.dumps(room), int(time.time())))
+
+    CHANGED.notify_all()
+
+
+def hang_load(code):
+    with sqlite3.connect(DB) as db:
+        row = db.execute('SELECT data, updated FROM hangman_rooms WHERE code=?', (code,)).fetchone()
+    if not row or time.time()-row[1] > 7*86400:
+        raise ValueError('Hangman room not found or expired.')
+    return json.loads(row[0])
+
+def hang_public(room, me):
+    word, guesses, result = room['word'], room['guesses'], room['result']
+    mask = ''.join(c if not c.isalpha() or c in guesses or result else '_' for c in word)
+    return {'players':room['players'], 'me':me, 'setter':room['setter'], 'guesser':1-room['setter'],
+            'round':room['round'], 'phase':'waiting' if len(room['players'])<2 else ('setting' if not word else 'playing' if not result else 'finished'),
+            'masked':mask if word else '', 'letters':guesses, 'misses':room['misses'],
+            'maxMisses':HANGMAN_MAX_MISSES, 'result':result, 'word':word if result else None,
+            'hint':room['hint'] if word else '', 'scores':room['scores'], 'revision':room.get('revision', 0)}
+
+def hang_action(req):
+    action = req.get('action')
+    name = str(req.get('name','')).strip()[:32]
+    if action == 'create':
+        if not name: raise ValueError('Enter your nickname.')
+        code,token=secrets.token_urlsafe(18),secrets.token_urlsafe(32)
+        room={'players':[name],'tokens':[token],'setter':0,'word':'','hint':'','guesses':[],
+              'misses':0,'result':'','round':1,'scores':[0,0]}
+        hang_store(code,room)
+        return {'code':code,'token':token,'state':hang_public(room,0)}
+    code=req.get('code')
+    if not isinstance(code,str) or not 12<=len(code)<=64: raise ValueError('Invalid invitation link.')
+    room=hang_load(code)
+    if action=='join':
+        if len(room['players'])>=2: raise ValueError('This room already has two players.')
+        if not name: raise ValueError('Enter your nickname.')
+        token=secrets.token_urlsafe(32)
+        room['players'].append(name);room['tokens'].append(token)
+        hang_store(code,room)
+        return {'code':code,'token':token,'state':hang_public(room,1)}
+    token=req.get('token')
+    if not isinstance(token,str) or token not in room['tokens']: raise ValueError('Player session not recognized.')
+    me=room['tokens'].index(token)
+    if action=='state': return hang_public(room,me)
+    if len(room['players'])!=2: raise ValueError('Waiting for your partner to join.')
+    if action=='set':
+        if me!=room['setter'] or room['word']: raise ValueError('You cannot set a word right now.')
+        word=str(req.get('word','')).strip().upper()
+        if not 2<=len(word)<=24 or not all(c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ -' for c in word) or not any(c.isalpha() for c in word):
+            raise ValueError('Use 2–24 characters: English letters, spaces and hyphens.')
+        room.update(word=word,hint=str(req.get('hint','')).strip()[:100],guesses=[],misses=0,result='')
+    elif action=='guess':
+        if me==room['setter'] or not room['word'] or room['result']: raise ValueError('Only the guesser can pick letters.')
+        letter=str(req.get('letter','')).upper()
+        if len(letter)!=1 or letter not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ': raise ValueError('Choose one letter A–Z.')
+        if letter in room['guesses']: raise ValueError('This letter was already picked.')
+        room['guesses'].append(letter)
+        if letter not in room['word']: room['misses']+=1
+        if all(c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' or c in room['guesses'] for c in room['word']):
+            room['result']='won';room['scores'][me]+=1
+        elif room['misses']>=HANGMAN_MAX_MISSES:
+            room['result']='lost';room['scores'][room['setter']]+=1
+    elif action=='next':
+        if not room['result']: raise ValueError('Complete this round first.')
+        room.update(setter=1-room['setter'],word='',hint='',guesses=[],misses=0,result='',round=room['round']+1)
+    else: raise ValueError('Unknown action.')
+    hang_store(code,room)
+    return hang_public(room,me)
+
+
+# Long-polling: a player waits for a change instead of requesting the full room every second.
+# Condition.wait_for releases LOCK while waiting, so other players can make moves.
+def watch_room(path, request):
+    code, token = request.get('code'), request.get('token')
+    if not isinstance(code, str) or not 12 <= len(code) <= 64:
+        raise ValueError('Invalid room invitation.')
+    if not isinstance(token, str):
+        raise ValueError('Player session not recognized.')
+    load_fn, public_fn = {
+        '/api': (load, public),
+        '/puzzle-api': (puzzle_load, puzzle_public),
+        '/hangman-api': (hang_load, hang_public),
+    }[path]
+    with CHANGED:
+        room = load_fn(code)
+        if token not in room['tokens']:
+            raise ValueError('Player session not recognized.')
+        rev = request.get('revision')
+        if type(rev) is not int:
+            rev = -1
+        def changed():
+            return load_fn(code).get('revision', 0) != rev
+        if not changed():
+            CHANGED.wait_for(changed, timeout=WATCH_TIMEOUT)
+        room = load_fn(code)
+        return public_fn(room, room['tokens'].index(token))
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self, payload, status=200, content_type='application/json'):
-        data = json.dumps(payload).encode() if content_type == 'application/json' else payload
+        data = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8') if content_type == 'application/json' else payload
+        can_gzip = 'gzip' in self.headers.get('Accept-Encoding', '').lower() and len(data) >= 700
+        if can_gzip:
+            data = gzip.compress(data, compresslevel=5)
         self.send_response(status)
         self.send_header('Content-Type', content_type)
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', 'private, max-age=300' if content_type.startswith('text/html') else 'no-store')
+        if can_gzip:
+            self.send_header('Content-Encoding', 'gzip')
+        self.send_header('Vary', 'Accept-Encoding')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'")
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The browser may cancel a pending watch on tab close.
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == '/hangman':
+            return self.respond((ROOT / 'hangman.html').read_bytes(), content_type='text/html; charset=utf-8')
         if path == '/puzzle':
             return self.respond((ROOT / 'puzzle.html').read_bytes(), content_type='text/html; charset=utf-8')
         if path == '/health':
@@ -161,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path not in ('/api', '/puzzle-api'):
+        if path not in ('/api', '/puzzle-api', '/hangman-api'):
             return self.respond({'error': 'Not found'}, 404)
         try:
             if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
@@ -172,9 +299,13 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(length))
             action = request.get('action')
             name = str(request.get('name', '')).strip()[:32]
+            if action == 'watch':
+                return self.respond(watch_room(path, request))
             with LOCK:
                 if path == '/puzzle-api':
                     return self.respond(puzzle_action(request))
+                if path == '/hangman-api':
+                    return self.respond(hang_action(request))
                 if action == 'create':
                     if not name:
                         raise ValueError('Please enter a nickname.')

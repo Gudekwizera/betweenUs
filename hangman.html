@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Between Us ♡ — Hangman</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fff7f8;color:#492b38;font:16px system-ui,-apple-system,sans-serif}main{max-width:560px;padding:20px 16px 45px;margin:auto}header{text-align:center;padding:18px 0}header h1{font:italic 43px Georgia,serif;color:#9d3159;margin:7px 0}a{color:#9d3159}nav{display:flex;justify-content:center;gap:16px;font-size:13px;margin:16px auto}section{background:white;border:1px solid #f0dbe3;border-radius:20px;padding:18px;margin:13px 0;box-shadow:0 4px 20px #9d31590a}h2{margin:6px 0 14px;font-size:21px}.muted{color:#95687b;font-size:14px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.between{justify-content:space-between}button,input{font:inherit;border-radius:12px;padding:12px 14px;border:1px solid #e9cbd7}input{width:100%;margin:7px 0 12px}button{background:#9d3159;color:white;cursor:pointer;font-weight:600}button.secondary{background:#fff;color:#9d3159}button:disabled{opacity:.4;cursor:default}.letters{display:grid;grid-template-columns:repeat(7,1fr);gap:7px;margin-top:14px}.letters button{padding:12px 0;background:#fbe9ee;color:#903455;border:1px solid #f3d4df}.letters button:disabled{background:#eee8ec;color:#92848b}.word{display:flex;justify-content:center;flex-wrap:wrap;gap:6px;margin:18px 0;font-weight:700}.tile{border-bottom:3px solid #9d3159;min-width:26px;min-height:40px;padding:7px 2px;text-align:center;font-size:23px}.space{border:0;min-width:13px}.progress{display:flex;justify-content:center;margin:8px auto;max-width:290px}.progress svg{width:210px;height:215px}.hint{background:#fff2f6;border-radius:12px;padding:12px;margin:10px 0}.error{color:#ac284f}.success{color:#237e56}#share{max-width:100%}[hidden]{display:none!important}@media(max-width:380px){.letters{gap:4px}.letters button{padding:10px 0}.tile{min-width:22px}}
+</style></head><body><main>
+<header><small class="muted">TWO HEARTS · ONE SECRET WORD</small><h1>Hangman ♡</h1><div class="muted">Make a guess. Reveal the mystery. Take turns.</div>
+<nav><a href="/">Pick a Number</a><a href="/puzzle">Puzzle Quest</a><a href="/hangman">Hangman</a></nav></header>
+<p id="error" role="alert" class="error"></p>
+<section id="entry"><h2 id="entryTitle">Create your private Hangman room</h2><p class="muted">No login. Just you and your partner.</p><input id="name" maxlength="32" placeholder="Your nickname" autocomplete="nickname"><button id="join">Create game ♡</button></section>
+<div id="game" hidden>
+<section><div class="row between"><strong id="players"></strong><span class="muted" id="round"></span></div><p class="muted" id="scores"></p><h2 id="status"></h2><button class="secondary" id="invite">Copy invitation link</button></section>
+<section id="setting" hidden><h2>Choose a secret word</h2><p class="muted">Your partner won't see the word until the round ends. Use 2–24 letters, with optional spaces or hyphens.</p><input id="secret" maxlength="24" placeholder="Your secret word" autocomplete="off" autocapitalize="characters"><input id="hint" maxlength="100" placeholder="Optional hint (e.g. An adventure)" autocomplete="off"><button id="set">Start guessing</button></section>
+<section id="playing" hidden><p class="muted" id="role"></p><div id="hintDisplay" class="hint" hidden></div>
+<div class="progress"><svg viewBox="0 0 210 215" role="img" aria-label="Hangman drawing showing wrong guesses"><g stroke="#563246" stroke-width="5" stroke-linecap="round" fill="none"><path d="M28 198H150M58 198V16H127V41"/><circle class="part" cx="127" cy="64" r="22"/><path class="part" d="M127 86V139"/><path class="part" d="M127 100L94 120"/><path class="part" d="M127 100L160 120"/><path class="part" d="M127 139L99 176"/><path class="part" d="M127 139L155 176"/></g></svg></div>
+<div class="word" id="word" aria-live="polite"></div><p class="muted" id="misses" style="text-align:center"></p>
+<div id="alphabet" class="letters"></div><div id="result" hidden><h2 id="resultText"></h2><button id="next">Switch roles &amp; play again ♡</button></div></section>
+</div>
+</main><script>
+const $=id=>document.getElementById(id), params=new URLSearchParams(location.search);
+let code=params.get('room'), token=code&&sessionStorage.getItem('hangman:'+code), state, busy=false;
+async function api(action,extra={}) {const r=await fetch('/hangman-api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,code,token,...extra})});const data=await r.json();if(!r.ok)throw Error(data.error||'Request failed');return data;}
+const error=e=>$('error').textContent=e.message;
+async function act(action,extra={}){if(busy)return;busy=true;try{const s=await api(action,extra);render(s.state||s);$('error').textContent='';}catch(e){error(e)}finally{busy=false}}
+function render(s){state=s;if(token)watchUpdates();$('entry').hidden=true;$('game').hidden=false;
+$('players').textContent=s.players.join(' ♡ ');$('round').textContent='Round '+s.round;
+$('scores').textContent=s.players.map((n,i)=>n+': '+s.scores[i]).join(' · ');
+const setter=s.players[s.setter], guesser=s.players[s.guesser]||'your partner';
+$('setting').hidden=!(s.phase==='setting'&&s.me===s.setter);
+$('playing').hidden=!(s.phase==='playing'||s.phase==='finished');
+$('invite').hidden=s.players.length===2;
+$('status').textContent=s.phase==='waiting'?'Waiting for your partner to join…':s.phase==='setting'?(s.me===s.setter?'Your turn to choose a secret word':'Waiting for '+setter+' to choose a word…'):s.phase==='playing'?(s.me===s.setter?guesser+' is guessing your word':'Guess the secret word!'):s.result==='won'?guesser+' guessed the word!':setter+' won this round!';
+if(s.phase==='playing'||s.phase==='finished'){
+$('role').textContent=s.me===s.setter?'You chose the word. Watch your partner guess!':'Pick a letter to reveal its position in the word.';
+$('hintDisplay').hidden=!s.hint;$('hintDisplay').textContent='Hint: '+s.hint;
+$('word').replaceChildren(...[...s.masked].map(c=>{let span=document.createElement('span');span.textContent=c==='_'?'':c;span.className='tile'+(c===' '?' space':'');span.setAttribute('aria-label',c==='_'?'Hidden letter':c);return span}));
+$('misses').textContent=s.misses+' / '+s.maxMisses+' wrong guesses';
+[...document.querySelectorAll('.part')].forEach((part,i)=>part.style.visibility=i<s.misses?'visible':'hidden');
+$('alphabet').replaceChildren(...[...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(letter=>{let btn=document.createElement('button');btn.textContent=letter;btn.disabled=s.me!==s.guesser||s.phase!=='playing'||s.letters.includes(letter);btn.setAttribute('aria-label','Guess '+letter);btn.onclick=()=>act('guess',{letter});return btn;}));
+$('result').hidden=s.phase!=='finished';$('resultText').textContent=s.phase==='finished'?(s.result==='won'?'🎉 Word found: ':'💗 The word was: ')+s.word:'';
+}}
+$('entryTitle').textContent=code?'You have been invited to play Hangman ♡':'Create your private Hangman room';
+$('join').textContent=code?'Accept invitation':'Create game ♡';
+$('join').onclick=async()=>{try{const d=await api(code?'join':'create',{name:$('name').value});code=d.code;token=d.token;sessionStorage.setItem('hangman:'+code,token);history.replaceState(null,'','/hangman?room='+encodeURIComponent(code));render(d.state);$('error').textContent='';}catch(e){error(e)}};
+$('invite').onclick=async()=>{const link=location.origin+'/hangman?room='+encodeURIComponent(code);try{await navigator.clipboard.writeText(link);$('invite').textContent='Link copied ♡';}catch(e){prompt('Copy this link',link)}};
+$('set').onclick=()=>act('set',{word:$('secret').value,hint:$('hint').value});
+$('next').onclick=()=>{act('next');$('secret').value='';$('hint').value='';};
+if(token)act('state');
+// An open request completes when the other player changes the game state,
+// otherwise after 18 seconds. This uses far less data than 1-second polling.
+let watchActive=false;
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function watchUpdates(){
+  if(watchActive)return;
+  watchActive=true;
+  let failures=0;
+  while(token){
+    if(document.hidden){await pause(1000);continue;}
+    if(!state){await pause(250);continue;}
+    try{
+      const updated=await api('watch',{revision:state.revision});
+      failures=0;
+      if(updated.revision!==state.revision && !busy)render(updated);
+      else if(updated.revision!==state.revision && busy)await pause(150);
+    }catch(e){
+      failures++;
+      await pause(Math.min(12000,1000*Math.pow(2,Math.min(failures,3))));
+    }
+  }
+  watchActive=false;
+}
+if(token)watchUpdates();
+// When entering a new room, the loop starts after the room is rendered.
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&token)watchUpdates();});
+
+</script></body></html>
