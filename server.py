@@ -172,7 +172,11 @@ def hang_public(room, me):
             'round':room['round'], 'phase':'waiting' if len(room['players'])<2 else ('setting' if not word else 'playing' if not result else 'finished'),
             'masked':mask if word else '', 'letters':guesses, 'misses':room['misses'],
             'maxMisses':HANGMAN_MAX_MISSES, 'result':result, 'word':word if result else None,
-            'hint':room['hint'] if word else '', 'scores':room['scores'], 'revision':room.get('revision', 0)}
+            'hint':room['hint'] if word and (room.get('hint_used', False) or bool(result)) else '',
+            'hintAvailable': bool(word and not result and room['misses']==HANGMAN_MAX_MISSES-1 and not room.get('hint_used', False)),
+            'hintUsed':room.get('hint_used', False),
+            'reward':room.get('reward', '') if result else '',
+            'scores':room['scores'], 'revision':room.get('revision', 0)}
 
 def hang_action(req):
     action = req.get('action')
@@ -181,7 +185,7 @@ def hang_action(req):
         if not name: raise ValueError('Enter your nickname.')
         code,token=secrets.token_urlsafe(18),secrets.token_urlsafe(32)
         room={'players':[name],'tokens':[token],'setter':0,'word':'','hint':'','guesses':[],
-              'misses':0,'result':'','round':1,'scores':[0,0]}
+              'misses':0,'result':'','round':1,'scores':[0,0], 'hint_used':False,'reward':''}
         hang_store(code,room)
         return {'code':code,'token':token,'state':hang_public(room,0)}
     code=req.get('code')
@@ -204,7 +208,16 @@ def hang_action(req):
         word=str(req.get('word','')).strip().upper()
         if not 2<=len(word)<=24 or not all(c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ -' for c in word) or not any(c.isalpha() for c in word):
             raise ValueError('Use 2–24 characters: English letters, spaces and hyphens.')
-        room.update(word=word,hint=str(req.get('hint','')).strip()[:100],guesses=[],misses=0,result='')
+        hint=str(req.get('hint','')).strip()[:100]
+        if not hint:
+            raise ValueError('Add a short hint so your partner can request it on their final chance.')
+        room.update(word=word,hint=hint,guesses=[],misses=0,result='',hint_used=False,reward='')
+    elif action=='request_hint':
+        if me==room['setter'] or not room['word'] or room['result']:
+            raise ValueError('Only the guesser can request a hint during an active round.')
+        if room['misses'] != HANGMAN_MAX_MISSES - 1 or room.get('hint_used', False):
+            raise ValueError('You can request one hint only when exactly one chance remains.')
+        room['hint_used'] = True
     elif action=='guess':
         if me==room['setter'] or not room['word'] or room['result']: raise ValueError('Only the guesser can pick letters.')
         letter=str(req.get('letter','')).upper()
@@ -213,12 +226,17 @@ def hang_action(req):
         room['guesses'].append(letter)
         if letter not in room['word']: room['misses']+=1
         if all(c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' or c in room['guesses'] for c in room['word']):
-            room['result']='won';room['scores'][me]+=1
+            room['result']='won'
+            points = 1 if room.get('hint_used', False) else 2
+            room['scores'][me] += points
+            room['reward'] = '🏅 Clue Catcher · +1 heart point' if room.get('hint_used', False) else '🏆 Word Wizard · +2 heart points'
         elif room['misses']>=HANGMAN_MAX_MISSES:
-            room['result']='lost';room['scores'][room['setter']]+=1
+            room['result']='lost'
+            room['scores'][room['setter']]+=1
+            room['reward']='🏆 Secret Keeper · +1 heart point'
     elif action=='next':
         if not room['result']: raise ValueError('Complete this round first.')
-        room.update(setter=1-room['setter'],word='',hint='',guesses=[],misses=0,result='',round=room['round']+1)
+        room.update(setter=1-room['setter'],word='',hint='',guesses=[],misses=0,result='',hint_used=False,reward='',round=room['round']+1)
     else: raise ValueError('Unknown action.')
     hang_store(code,room)
     return hang_public(room,me)
