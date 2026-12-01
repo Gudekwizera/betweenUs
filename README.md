@@ -1,6 +1,8 @@
-# Between Us ♡
+# Between Us ♡ — Two games for two people
 
-A lightweight, account-free, two-person game using the Python standard library.
+**Pick a Number:** `/` · **Puzzle Quest:** `/puzzle`
+
+Both games support two players with invitation links, no email registration, and separate rooms. Puzzle Quest includes five cooperative stages, private split clues, shared chat, hints and synchronized progress.
 
 ## Run locally
 
@@ -8,16 +10,16 @@ A lightweight, account-free, two-person game using the Python standard library.
 python server.py
 ```
 
-Open `http://localhost:8000` on a device, create a room, then open the invitation link in a private browser window to test the second player. The second person clicks **Accept invitation**, and the board unlocks for both people.
+Open `http://localhost:8000/puzzle` and invite another browser session. For a local self-test, use a second incognito/private window so each player has an independent session token.
 
-## Render deployment
+## Render settings
 
-- Runtime: **Python**
-- Build command: `python -m compileall -q .`
-- Start command: `python server.py`
-- Health check: `/health`
-- Set `WEB_CONCURRENCY=1` if offered (this is a single-process SQLite app).
+Keep the existing Render Python Web Service:
+- Build: `python -m compileall -q .`
+- Start: `python server.py`
+- No extra dependencies
 
-This prototype uses a local SQLite database at `/tmp/between-us.sqlite3`. The free hosting instance may restart or sleep, and its local data may be lost on restart or redeployment. For long-term persistence, use a managed database. No player email or password is required.
+The service auto-deploys new commits to `main`. All six files should be in the repository ROOT: `server.py`, `index.html`, `questions.json`, `README.md`, `puzzle.html`, `puzzle_data.json`.
 
-Room links are bearer invitations; only share them with intended players. The first two participants occupy the only available player slots.
+### Limitations
+Rooms expire after 7 days without activity, and SQLite lives in `/tmp`. Render free hosting uses **ephemeral storage**, so rooms may be lost after a restart or redeploy. Invite links must be kept private. Anyone with the join link can occupy the second player slot. This is a private-link game, not a password-secured chat.

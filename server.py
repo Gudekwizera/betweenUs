@@ -15,8 +15,10 @@ DB = Path(os.environ.get('DATABASE_PATH', '/tmp/between-us.sqlite3'))
 DB.parent.mkdir(parents=True, exist_ok=True)
 LOCK = threading.RLock()
 QUESTIONS = json.loads((ROOT / 'questions.json').read_text(encoding='utf-8'))
+PUZZLES = json.loads((ROOT / 'puzzle_data.json').read_text(encoding='utf-8'))
 with sqlite3.connect(DB) as db:
     db.execute('CREATE TABLE IF NOT EXISTS rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS puzzle_rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)')
 
 
 def store(code, room):
@@ -41,6 +43,98 @@ def public(room, player):
     }
 
 
+def puzzle_store(code, room):
+    with sqlite3.connect(DB) as db:
+        db.execute('INSERT OR REPLACE INTO puzzle_rooms VALUES (?, ?, ?)', (code, json.dumps(room), int(time.time())))
+
+
+def puzzle_load(code):
+    with sqlite3.connect(DB) as db:
+        row = db.execute('SELECT data, updated FROM puzzle_rooms WHERE code=?', (code,)).fetchone()
+    if not row or time.time() - row[1] > 7 * 86400:
+        raise ValueError('Puzzle room expired or not found. Create a new room.')
+    return json.loads(row[0])
+
+
+def puzzle_public(room, me):
+    level = room['level']
+    challenge = PUZZLES[level] if level < len(PUZZLES) else None
+    return {
+        'players': room['players'], 'me': me, 'level': level,
+        'puzzle': {'title': challenge['title'], 'scene': challenge['scene'],
+                   'clue': challenge['clues'][me]} if challenge else None,
+        'messages': room['messages'][-50:], 'hint': room['hint'],
+        'feedback': room['feedback'],
+    }
+
+
+def puzzle_action(request):
+    action = request.get('action')
+    name = str(request.get('name', '')).strip()[:32]
+    if action == 'create':
+        if not name:
+            raise ValueError('Please enter your nickname.')
+        code, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
+        room = {'players': [name], 'tokens': [token], 'level': 0,
+                'messages': [], 'hint': '', 'feedback': ''}
+        puzzle_store(code, room)
+        return {'code': code, 'token': token, 'state': puzzle_public(room, 0)}
+    code = request.get('code')
+    if not isinstance(code, str) or not 12 <= len(code) <= 64:
+        raise ValueError('Invalid puzzle invitation link.')
+    room = puzzle_load(code)
+    if action == 'join':
+        if len(room['players']) >= 2:
+            raise ValueError('This puzzle room already has two players.')
+        if not name:
+            raise ValueError('Please enter your nickname.')
+        token = secrets.token_urlsafe(32)
+        room['players'].append(name)
+        room['tokens'].append(token)
+        puzzle_store(code, room)
+        return {'code': code, 'token': token, 'state': puzzle_public(room, 1)}
+    token = request.get('token')
+    if not isinstance(token, str) or token not in room['tokens']:
+        raise ValueError('Player session not recognized. Please use your original browser tab.')
+    me = room['tokens'].index(token)
+    if action == 'state':
+        return puzzle_public(room, me)
+    if action == 'chat':
+        message = str(request.get('message', '')).strip()[:300]
+        if not message:
+            raise ValueError('Enter a message.')
+        room['messages'].append({'by': room['players'][me], 'text': message})
+        room['messages'] = room['messages'][-50:]
+    elif action in ('solve', 'hint'):
+        if len(room['players']) < 2 or room['level'] >= len(PUZZLES):
+            raise ValueError('Both players must join before solving puzzles.')
+        challenge = PUZZLES[room['level']]
+        if action == 'hint':
+            room['hint'] = challenge['hint']
+        else:
+            answer = str(request.get('answer', '')).strip().upper()
+            normalized = ''.join(c for c in answer if c.isalnum() and c.isascii())
+            if not normalized:
+                raise ValueError('Enter your solution.')
+            if normalized == challenge['answer']:
+                room['level'] += 1
+                room['feedback'] = 'Unlocked! Great teamwork. ♡' if room['level'] < len(PUZZLES) else 'Congratulations! You solved every mystery together.'
+                room['hint'] = ''
+            else:
+                room['feedback'] = 'Not quite — combine both clues and try again!'
+    elif action == 'restart':
+        if len(room['players']) < 2 or room['level'] < len(PUZZLES):
+            raise ValueError('Complete your current adventure first.')
+        room['level'] = 0
+        room['messages'] = []
+        room['hint'] = ''
+        room['feedback'] = ''
+    else:
+        raise ValueError('Unknown puzzle action.')
+    puzzle_store(code, room)
+    return puzzle_public(room, me)
+
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self, payload, status=200, content_type='application/json'):
         data = json.dumps(payload).encode() if content_type == 'application/json' else payload
@@ -57,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == '/puzzle':
+            return self.respond((ROOT / 'puzzle.html').read_bytes(), content_type='text/html; charset=utf-8')
         if path == '/health':
             return self.respond({'ok': True})
         if path == '/':
@@ -64,7 +160,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond({'error': 'Not found'}, 404)
 
     def do_POST(self):
-        if urlparse(self.path).path != '/api':
+        path = urlparse(self.path).path
+        if path not in ('/api', '/puzzle-api'):
             return self.respond({'error': 'Not found'}, 404)
         try:
             if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
@@ -76,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
             action = request.get('action')
             name = str(request.get('name', '')).strip()[:32]
             with LOCK:
+                if path == '/puzzle-api':
+                    return self.respond(puzzle_action(request))
                 if action == 'create':
                     if not name:
                         raise ValueError('Please enter a nickname.')
